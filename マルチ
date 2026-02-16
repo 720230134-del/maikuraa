@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<title>MiniCraft — Multiplayer Client</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  html,body{height:100%;margin:0;background:#0b2740;color:#fff;font-family:system-ui,-apple-system,Segoe UI,Roboto,"Hiragino Kaku Gothic ProN",sans-serif;overflow:hidden}
+  canvas{display:block}
+  /* minimal HUD & small hotbar + HP above */
+  #hudTop{position:fixed;left:12px;top:12px;z-index:9999;pointer-events:none}
+  .panelSmall{background:rgba(0,0,0,0.45);padding:6px;border-radius:8px;font-family:monospace;font-size:13px;color:#ddd}
+  #leftButtons{position:fixed;left:12px;top:120px;z-index:9999;display:flex;flex-direction:column;gap:8px;pointer-events:auto}
+  .btn{background:rgba(255,255,255,0.06);color:#fff;padding:8px;border-radius:8px;cursor:pointer;font-size:13px}
+  #crosshair{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none;width:20px;height:20px;display:flex;align-items:center;justify-content:center;z-index:9998}
+  #crosshair:before,#crosshair:after{content:'';position:absolute;background:rgba(255,255,255,0.95)}
+  #crosshair:before{width:2px;height:14px;border-radius:1px}
+  #crosshair:after{height:2px;width:14px;border-radius:1px}
+  #hotbarContainer{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:9999;pointer-events:none;display:flex;flex-direction:column;align-items:center;gap:6px}
+  #hpAbove{display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:10px;background:rgba(0,0,0,0.45);pointer-events:none}
+  #hotbar{pointer-events:auto;display:flex;gap:6px;background:rgba(0,0,0,0.42);padding:8px;border-radius:12px;box-shadow:0 8px 18px rgba(0,0,0,0.5)}
+  .slot{width:48px;height:48px;border-radius:8px;background:linear-gradient(180deg,rgba(255,255,255,0.02),rgba(0,0,0,0.06));display:flex;flex-direction:column;align-items:center;justify-content:center;border:2px solid rgba(0,0,0,0.08);font-size:18px;color:#fff;user-select:none}
+  .slot .icon{font-size:20px}
+  .slot .count{font-size:12px;color:#ffd;margin-top:4px}
+  .slot.selected{outline:2px solid #ffd36b;transform:translateY(-3px);box-shadow:0 10px 24px rgba(0,0,0,0.5)}
+  #msg{position:fixed;left:50%;top:12%;transform:translateX(-50%);display:none;background:rgba(0,0,0,0.6);color:#fff;padding:8px 12px;border-radius:8px;z-index:9999}
+  @media (max-width:600px){ .slot{width:40px;height:40px;font-size:16px} .slot .icon{font-size:18px} }
+</style>
+</head>
+<body>
+  <div id="hudTop"><div id="info" class="panelSmall">Mode: <span id="modeLabel">クリエイティブ</span></div></div>
+  <div id="leftButtons">
+    <div id="survivalBtn" class="btn">切替: サバイバルにする</div>
+    <div id="actionToggle" class="btn">切替: 操作 - 設置</div>
+    <div id="inventoryBtn" class="btn">I: インベントリ</div>
+  </div>
+
+  <div id="crosshair"></div>
+  <div id="lockHint" style="position:fixed;left:50%;top:58%;transform:translate(-50%,-50%);background:rgba(0,0,0,0.8);color:#fff;padding:10px 14px;border-radius:10px;z-index:9999">クリックでマウスロック（Escで解除）</div>
+  <div id="msg"></div>
+
+  <div id="hotbarContainer">
+    <div id="hpAbove" style="display:flex;align-items:center">
+      <div style="font-size:13px;color:#ddd;margin-right:6px">HP</div>
+      <div id="hearts" style="display:flex;gap:4px"></div>
+      <div id="hpNum" style="font-size:13px;color:#ddd;margin-left:8px"></div>
+    </div>
+    <div id="hotbar"></div>
+    <div id="hotbarLabel" style="font-size:12px;color:#ddd">1–9で選択 / 採取で自動追加</div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160/build/three.min.js"></script>
+  <script>
+/* ========= Client (complete) =========
+ - Pixel-style blocks, small hotbar, HP above hotbar (as requested)
+ - Initial client inventory.tnt = 64
+ - Network: WebSocket to server.js above (authoritative server)
+ - placeAtPreview/mineAtPreview send requests to server (requestPlace/requestMine)
+ - If server not connected, local fallback works (useful for offline testing)
+*/
+
+// ---- Config: change if your server is remote ----
+const SERVER_URL = (location.hostname === 'localhost' || location.hostname === '127.0.0.1') ? 'ws://localhost:8080' : 'wss://YOUR_DOMAIN_OR_IP:8080';
+
+// ---- Three.js setup (same style as before, pixel textures) ----
+const scene = new THREE.Scene();
+const DAY_COLOR = new THREE.Color(0x87ceeb);
+scene.background = DAY_COLOR.clone();
+
+const renderer = new THREE.WebGLRenderer({antialias:false});
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = false;
+document.body.appendChild(renderer.domElement);
+
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 2000);
+camera.position.set(0,28,0);
+const hemi = new THREE.HemisphereLight(0xffffff,0x444466,0.9); scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xffffff,0.6); sun.position.set(120,200,100); scene.add(sun);
+
+// ---- UI helpers ----
+const msgEl = document.getElementById('msg');
+function showMsg(t, ms=1200){ msgEl.textContent=t; msgEl.style.display='block'; clearTimeout(showMsg._t); showMsg._t=setTimeout(()=>msgEl.style.display='none', ms); }
+const modeLabelEl = document.getElementById('modeLabel');
+const heartsEl = document.getElementById('hearts');
+const hpNumEl = document.getElementById('hpNum');
+
+// ---- Player variables ----
+const PLAYER_H = 1.9, PLAYER_R = 0.25;
+let pos = {x:0,y:40,z:0}, velY=0, yaw=0, pitch=0, onGround=false;
+const keys = {};
+addEventListener('keydown', e=>keys[e.key.toLowerCase()]=true);
+addEventListener('keyup', e=>keys[e.key.toLowerCase()]=false);
+renderer.domElement.onclick = ()=>{ if(document.pointerLockElement !== renderer.domElement) renderer.domElement.requestPointerLock(); };
+document.addEventListener('pointerlockchange', ()=>{ document.getElementById('lockHint').style.display = document.pointerLockElement === renderer.domElement ? 'none' : 'block'; });
+renderer.domElement.addEventListener('mousemove', e=>{ if(document.pointerLockElement !== renderer.domElement) return; yaw -= e.movementX*0.0026; pitch -= e.movementY*0.0026; pitch=Math.max(-1.55, Math.min(1.55, pitch)); });
+
+// ---- World & blocks (same as earlier, pixel textures and materials) ----
+const CHUNK_SIZE = 16, LOAD_RADIUS = 3;
+const BLOCK = { AIR:-1, BEDROCK:9, GRASS:0, DIRT:8, WOOD:1, LEAF:2, STONE:3, GLASS:4, TNT:11 };
+const chunks = new Map();
+
+function chunkKey(cx,cz){ return `${cx},${cz}`; }
+function worldToChunk(x){ return Math.floor(x/CHUNK_SIZE); }
+function terrainHeight(x,z){ return Math.floor(Math.sin(x*0.05)*2 + Math.sin(z*0.05)*2 + 6); }
+
+function generateChunk(cx,cz){
+  const k = chunkKey(cx,cz); if(chunks.has(k)) return;
+  const map = new Map(); const baseX = cx*CHUNK_SIZE, baseZ = cz*CHUNK_SIZE;
+  for(let lx=0; lx<CHUNK_SIZE; lx++) for(let lz=0; lz<CHUNK_SIZE; lz++){
+    const wx = baseX + lx, wz = baseZ + lz, h = terrainHeight(wx,wz);
+    for(let y=0;y<=h;y++){
+      const key = `${wx},${y},${wz}`;
+      if(y===0) map.set(key, BLOCK.BEDROCK);
+      else if(y===h) map.set(key, BLOCK.GRASS);
+      else map.set(key, BLOCK.DIRT);
+    }
+    if(Math.random()<0.025){
+      const tx = baseX + Math.floor(Math.random()*CHUNK_SIZE), tz = baseZ + Math.floor(Math.random()*CHUNK_SIZE);
+      const ty = terrainHeight(tx,tz)+1;
+      for(let i=0;i<3;i++) map.set(`${tx},${ty+i},${tz}`, BLOCK.WOOD);
+      for(let dx=-1;dx<=1;dx++) for(let dz=-1;dz<=1;dz++) map.set(`${tx+dx},${ty+3},${tz+dz}`, BLOCK.LEAF);
+    }
+  }
+  chunks.set(k, { blocks: map, cx, cz });
+}
+
+// pixel texture utilities
+function pixelTexture(draw){
+  const c = document.createElement('canvas'); c.width = c.height = 16;
+  const ctx = c.getContext('2d'); ctx.imageSmoothingEnabled=false;
+  draw(ctx);
+  const tex = new THREE.CanvasTexture(c);
+  tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+  return tex;
+}
+const tex = {};
+// Colors pulled from provided landscape image — natural greens
+tex.grassTop = pixelTexture(ctx=>{ ctx.fillStyle='#7d9945'; ctx.fillRect(0,0,16,16); ctx.fillStyle='#597a33'; for(let y=0;y<16;y+=2) for(let x=(y%4?0:1); x<16; x+=4) ctx.fillRect(x,y,1,1); });
+tex.dirt = pixelTexture(ctx=>{ ctx.fillStyle='#596635'; ctx.fillRect(0,0,16,16); ctx.fillStyle='#484e30'; for(let i=0;i<28;i++) ctx.fillRect(Math.random()*16|0, Math.random()*16|0, 1,1); });
+tex.stone = pixelTexture(ctx=>{ ctx.fillStyle='#7f7f7f'; ctx.fillRect(0,0,16,16); ctx.fillStyle='#5f5f5f'; for(let i=0;i<36;i++) ctx.fillRect(Math.random()*16|0, Math.random()*16|0, 1,1); });
+tex.wood = pixelTexture(ctx=>{ ctx.fillStyle='#c79a63'; ctx.fillRect(0,0,16,16); ctx.fillStyle='#a67943'; for(let y=0;y<16;y+=3) ctx.fillRect(0,y,16,1); });
+tex.leaf = pixelTexture(ctx=>{ ctx.fillStyle='#597a33'; ctx.fillRect(0,0,16,16); ctx.fillStyle='#49642a'; for(let i=0;i<22;i++) ctx.fillRect(Math.random()*16|0, Math.random()*16|0, 1,1); });
+tex.glass = pixelTexture(ctx=>{ ctx.fillStyle='#9fd8ff'; ctx.fillRect(0,0,16,16); ctx.globalAlpha=0.18; ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,8,8); ctx.globalAlpha=1.0; });
+tex.tnt = pixelTexture(ctx=>{ ctx.fillStyle='#d33a2a'; ctx.fillRect(0,0,16,16); ctx.fillStyle='#ffffff'; ctx.fillRect(0,6,16,4); });
+
+const mats = {};
+mats[BLOCK.GRASS] = new THREE.MeshLambertMaterial({ map: tex.grassTop });
+mats[BLOCK.DIRT]  = new THREE.MeshLambertMaterial({ map: tex.dirt });
+mats[BLOCK.WOOD]  = new THREE.MeshLambertMaterial({ map: tex.wood });
+mats[BLOCK.LEAF]  = new THREE.MeshLambertMaterial({ map: tex.leaf, transparent:true, opacity:0.95 });
+mats[BLOCK.STONE] = new THREE.MeshLambertMaterial({ map: tex.stone });
+mats[BLOCK.GLASS] = new THREE.MeshLambertMaterial({ map: tex.glass, transparent:true, opacity:0.55 });
+mats[BLOCK.TNT]   = new THREE.MeshLambertMaterial({ map: tex.tnt });
+mats[BLOCK.BEDROCK] = new THREE.MeshLambertMaterial({ color:0x111111 });
+
+// instanced
+const geom = new THREE.BoxGeometry(1,1,1);
+let instancedMeshes = {}, needRebuild = true;
+function rebuildInstanced(){
+  Object.values(instancedMeshes).forEach(m=>{ try{ scene.remove(m); }catch(e){} });
+  instancedMeshes = {};
+  const counts = {}, blocksList = {};
+  for(const [ck,ch] of chunks.entries()){
+    const dx = ch.cx - worldToChunk(pos.x), dz = ch.cz - worldToChunk(pos.z);
+    if(Math.abs(dx) > LOAD_RADIUS || Math.abs(dz) > LOAD_RADIUS) continue;
+    ch.blocks.forEach((t,key)=>{
+      if(t===undefined||t<0) return;
+      counts[t] = (counts[t]||0) + 1;
+      if(!blocksList[t]) blocksList[t] = [];
+      blocksList[t].push(key.split(',').map(Number));
+    });
+  }
+  Object.keys(counts).forEach(t=>{
+    const mat = mats[t] || new THREE.MeshLambertMaterial({ color:0xff00ff });
+    const mesh = new THREE.InstancedMesh(geom, mat, counts[t]);
+    mesh.castShadow=false; mesh.receiveShadow=false;
+    instancedMeshes[t] = mesh; scene.add(mesh);
+  });
+  const tmp = new THREE.Object3D();
+  Object.keys(blocksList).forEach(k=>{
+    const arr = blocksList[k]; let idx=0;
+    arr.forEach(p=>{
+      tmp.position.set(p[0],p[1],p[2]); tmp.updateMatrix();
+      if(instancedMeshes[k]) instancedMeshes[k].setMatrixAt(idx++, tmp.matrix);
+    });
+    if(instancedMeshes[k]) instancedMeshes[k].instanceMatrix.needsUpdate = true;
+  });
+}
+
+// init chunks
+function ensureInitialChunks(){ const pcx = worldToChunk(pos.x), pcz = worldToChunk(pos.z); for(let cx=pcx-LOAD_RADIUS; cx<=pcx+LOAD_RADIUS; cx++) for(let cz=pcz-LOAD_RADIUS; cz<=pcz+LOAD_RADIUS; cz++) generateChunk(cx,cz); }
+ensureInitialChunks();
+
+// block helpers (client local world copy)
+function getBlock(x,y,z){
+  const ck = chunkKey(worldToChunk(x), worldToChunk(z));
+  const ch = chunks.get(ck);
+  if(!ch) return undefined;
+  return ch.blocks.get(`${x},${y},${z}`);
+}
+function hasBlock(x,y,z){ const ck = chunkKey(worldToChunk(x), worldToChunk(z)); const ch = chunks.get(ck); if(!ch) return false; return ch.blocks.has(`${x},${y},${z}`); }
+function addBlock(x,y,z,t){
+  if(y<=0) return;
+  const ck = chunkKey(worldToChunk(x), worldToChunk(z));
+  if(!chunks.has(ck)) generateChunk(worldToChunk(x), worldToChunk(z));
+  const ch = chunks.get(ck);
+  ch.blocks.set(`${x},${y},${z}`, t);
+  needRebuild = true;
+}
+function removeBlock(x,y,z){
+  if(y<=0) return;
+  const ck = chunkKey(worldToChunk(x), worldToChunk(z));
+  const ch = chunks.get(ck);
+  if(!ch) return;
+  ch.blocks.delete(`${x},${y},${z}`);
+  needRebuild = true;
+}
+
+// ---- Inventory & hotbar: initial hotbar empty, initial TNT 64 in inventory ----
+const inventory = { wood:0, stone:0, glass:0, tnt:64 }; // keep TNT at 64 by default (server authoritative will override)
+let hotbarSlots = new Array(9).fill(null);
+let hotbarSelectedIndex = 0;
+const hotbarEl = document.getElementById('hotbar');
+
+function buildHotbarDOM(){
+  hotbarEl.innerHTML='';
+  for(let i=0;i<9;i++){
+    const slot = document.createElement('div'); slot.className='slot'; slot.dataset.index = i;
+    const icon = document.createElement('div'); icon.className='icon';
+    const count = document.createElement('div'); count.className='count';
+    slot.appendChild(icon); slot.appendChild(count);
+    slot.addEventListener('click', ()=>{ hotbarSelectedIndex = Number(slot.dataset.index); updateHotbarUI(); showMsg('スロット ' + (hotbarSelectedIndex+1) + ' を選択'); });
+    hotbarEl.appendChild(slot);
+  }
+}
+buildHotbarDOM();
+
+function iconFor(k){ if(!k) return ''; if(k==='wood') return '🪵'; if(k==='stone') return '🪨'; if(k==='glass') return '🔹'; if(k==='tnt') return '💣'; return '?'; }
+
+function updateHotbarUI(){
+  const slots = hotbarEl.children;
+  for(let i=0;i<9;i++){
+    const slot = slots[i];
+    const key = hotbarSlots[i];
+    slot.querySelector('.icon').textContent = key ? iconFor(key) : '';
+    slot.querySelector('.count').textContent = key ? (inventory[key]===Infinity ? '∞' : (inventory[key]||0)) : '';
+    if(i===hotbarSelectedIndex) slot.classList.add('selected'); else slot.classList.remove('selected');
+  }
+}
+
+// when mining, call giveItem to auto-fill hotbar if empty
+function giveItem(type, amount=1){
+  for(let i=0;i<9;i++){
+    if(hotbarSlots[i] === type){
+      inventory[type] = (inventory[type]===Infinity?Infinity: (inventory[type]||0) + amount);
+      updateHotbarUI(); return;
+    }
+  }
+  for(let i=0;i<9;i++){
+    if(hotbarSlots[i] === null){
+      hotbarSlots[i] = type;
+      inventory[type] = (inventory[type]===Infinity?Infinity: (inventory[type]||0) + amount);
+      hotbarSelectedIndex = i; updateHotbarUI(); return;
+    }
+  }
+  inventory[type] = (inventory[type]===Infinity?Infinity: (inventory[type]||0) + amount);
+  updateHotbarUI();
+}
+
+// ---- placement / mining code now sends requests to server ----
+const raycaster = new THREE.Raycaster();
+function computePlacement(maxDistance = null){
+  const dir = new THREE.Vector3(); camera.getWorldDirection(dir);
+  const maxD = maxDistance === null ? 6 : maxDistance;
+  raycaster.set(camera.position, dir);
+  const objects = []; Object.values(instancedMeshes).forEach(m=>{ if(m) objects.push(m); });
+  const intersects = raycaster.intersectObjects(objects, true);
+  if(intersects.length>0){
+    const inter = intersects[0];
+    if(inter.distance > maxD){
+      const fx = Math.floor(camera.position.x + dir.x * maxD), fy = Math.floor(camera.position.y + dir.y * maxD), fz = Math.floor(camera.position.z + dir.z * maxD);
+      return { hit:false, placeX:fx, placeY:fy, placeZ:fz, dist:Infinity };
+    }
+    let hitX,hitY,hitZ;
+    if(typeof inter.instanceId!=='undefined' && inter.object && inter.object.getMatrixAt){
+      const mtx = new THREE.Matrix4(); inter.object.getMatrixAt(inter.instanceId, mtx);
+      const posVec = new THREE.Vector3().setFromMatrixPosition(mtx);
+      hitX=Math.floor(posVec.x); hitY=Math.floor(posVec.y); hitZ=Math.floor(posVec.z);
+    } else { hitX=Math.floor(inter.point.x); hitY=Math.floor(inter.point.y); hitZ=Math.floor(inter.point.z); }
+    const normal = inter.face ? inter.face.normal.clone() : new THREE.Vector3(0,1,0);
+    normal.applyMatrix3(new THREE.Matrix3().getNormalMatrix(inter.object.matrixWorld)).normalize();
+    const placePoint = inter.point.clone().addScaledVector(normal,0.5);
+    const placeX = Math.floor(placePoint.x), placeY = Math.floor(placePoint.y), placeZ = Math.floor(placePoint.z);
+    return { hit:true, x:hitX, y:hitY, z:hitZ, placeX, placeY, placeZ, dist: inter.distance };
+  }
+  const dirv = new THREE.Vector3(); camera.getWorldDirection(dirv);
+  const fx = Math.floor(camera.position.x + dirv.x*6), fy = Math.floor(camera.position.y + dirv.y*6), fz = Math.floor(camera.position.z + dirv.z*6);
+  return { hit:false, placeX:fx, placeY:Math.max(1,fy), placeZ:fz, dist:Infinity };
+}
+
+// action mode
+let actionMode = 'place';
+document.getElementById('actionToggle').addEventListener('click', ()=>{
+  actionMode = actionMode === 'place' ? 'mine' : 'place';
+  document.getElementById('actionToggle').textContent = `切替: 操作 - ${actionMode === 'place' ? '設置' : '採取'}`;
+  showMsg('モード: ' + (actionMode === 'place' ? '設置' : '採取'));
+});
+
+let lastMineTime=0, lastPlaceTime=0, mineDelay=0.15;
+
+// Networked placement/mine: sends request to server; fallback locally if disconnected
+function requestPlace(x,y,z, blockType){
+  if(ws && ws.readyState === WebSocket.OPEN){
+    ws.send(JSON.stringify({ type:'place', x:x|0, y:y|0, z:z|0, blockType }));
+  } else {
+    // offline fallback -- local place
+    addBlock(x,y,z, mapBlockNameToConst(blockType));
+    showMsg('サーバー未接続: ローカルで配置');
+  }
+}
+function requestMine(x,y,z){
+  if(ws && ws.readyState === WebSocket.OPEN){
+    ws.send(JSON.stringify({ type:'mine', x:x|0, y:y|0, z:z|0 }));
+  } else {
+    // offline fallback
+    const t = getBlock(x,y,z);
+    if(t !== undefined){ removeBlock(x,y,z); showMsg('サーバー未接続: ローカルで破壊'); }
+  }
+}
+
+function placeAtPreview(){
+  const now = performance.now()/1000; if(now - lastPlaceTime < mineDelay){ showMsg('早すぎる'); return; }
+  const p = computePlacement();
+  p.placeY = Math.max(1, p.placeY);
+  for(let yy=p.placeY; yy<=p.placeY+3; yy++){ if(!hasBlock(p.placeX, yy, p.placeZ)){ p.placeY = yy; break; } }
+  if(hasBlock(p.placeX, p.placeY, p.placeZ)){ showMsg('そこには置けません'); return; }
+  const key = hotbarSlots[hotbarSelectedIndex];
+  if(!key){ showMsg('ホットバーにアイテムがありません'); return; }
+  // translate key to block name strings expected by server:
+  const bname = key;
+  requestPlace(p.placeX, p.placeY, p.placeZ, bname);
+  lastPlaceTime = now;
+}
+
+function mineAtPreview(){
+  const now = performance.now()/1000; if(now - lastMineTime < mineDelay){ showMsg('早すぎる'); return; }
+  const p = computePlacement();
+  if(p.hit && typeof p.x !== 'undefined'){
+    const t = getBlock(p.x,p.y,p.z);
+    if(t === BLOCK.BEDROCK){ showMsg('ベッドロックは壊せません'); return; }
+    // request mine
+    requestMine(p.x,p.y,p.z);
+    lastMineTime = now;
+  } else showMsg('採取対象が見つかりません');
+}
+
+// hook mouse actions
+renderer.domElement.addEventListener('mousedown', e=>{
+  if(document.pointerLockElement !== renderer.domElement){ if(e.button===0) renderer.domElement.requestPointerLock(); return; }
+  if(e.button === 0){ if(actionMode === 'place') placeAtPreview(); else mineAtPreview(); }
+  else if(e.button===2){
+    const p = computePlacement();
+    if(p.hit && getBlock(p.x,p.y,p.z) === BLOCK.TNT){
+      requestMine(p.x,p.y,p.z); // server will handle explosion logic if desired; here just request mine to trigger explosion server-side (server could special-case tnt)
+      showMsg('TNT起爆要求を送信');
+    } else showMsg('操作対象がありません');
+  }
+});
+renderer.domElement.addEventListener('contextmenu', e=>e.preventDefault());
+
+// -- Networking: WebSocket client --
+let ws = null;
+let myId = null;
+const otherPlayers = new Map(); // id -> { mesh, lastUpdate }
+
+function connectToServer(){
+  try {
+    ws = new WebSocket(SERVER_URL);
+  } catch(e){
+    console.error('WS connect error', e);
+    showMsg('サーバー接続失敗');
+    return;
+  }
+  ws.addEventListener('open', ()=>{ console.log('WS open'); ws.send(JSON.stringify({ type:'join', name:'player' })); showMsg('サーバー接続完了'); });
+  ws.addEventListener('message', (ev)=>{ handleServerMessage(ev.data); });
+  ws.addEventListener('close', ()=>{ showMsg('サーバー切断'); myId = null; });
+  ws.addEventListener('error', (e)=>{ console.warn('ws err', e); showMsg('WS エラー'); });
+}
+connectToServer();
+
+function handleServerMessage(data){
+  let msg;
+  try{ msg = JSON.parse(data); } catch(e){ return; }
+  if(msg.type === 'welcome'){ myId = msg.id; console.log('welcome', myId); }
+  else if(msg.type === 'snapshot'){
+    // set up initial world (blocks)
+    if(Array.isArray(msg.blocks)){
+      // clear local world and add snapshot blocks (simple approach)
+      // For simplicity we won't clear existing chunks; just add blocks
+      msg.blocks.forEach(b=> addBlock(b.x, b.y, b.z, mapBlockNameToConst(b.t)));
+      needRebuild = true;
+    }
+    if(Array.isArray(msg.players)){
+      msg.players.forEach(p => {
+        if(p.id === myId) return;
+        spawnOrUpdateOtherPlayer(p);
+      });
+    }
+  } else if(msg.type === 'state'){
+    // update other players (simple interpolation)
+    if(Array.isArray(msg.players)){
+      msg.players.forEach(p=>{
+        if(p.id === myId) return;
+        spawnOrUpdateOtherPlayer(p);
+      });
+      // remove those absent
+      const present = new Set(msg.players.map(p=>p.id));
+      for(const id of Array.from(otherPlayers.keys())){
+        if(!present.has(id)){ const o = otherPlayers.get(id); if(o && o.mesh) scene.remove(o.mesh); otherPlayers.delete(id); }
+      }
+    }
+  } else if(msg.type === 'blockUpdate'){
+    const b = msg.block;
+    if(b.t === null) removeBlock(b.x, b.y, b.z);
+    else addBlock(b.x, b.y, b.z, mapBlockNameToConst(b.t));
+    needRebuild = true;
+  } else if(msg.type === 'inventory'){
+    if(msg.id === myId){
+      // server authoritative inventory for me
+      for(const k in msg.inventory) inventory[k] = msg.inventory[k];
+      updateHotbarUI();
+      showMsg('所持が更新されました');
+    }
+  } else if(msg.type === 'error'){
+    showMsg(msg.msg || 'server error');
+  } else if(msg.type === 'chat'){
+    // ignore or display
+    console.log(`[chat] ${msg.name}: ${msg.text}`);
+  } else if(msg.type === 'playerLeft'){
+    const id = msg.id;
+    if(otherPlayers.has(id)){ const o = otherPlayers.get(id); if(o && o.mesh) scene.remove(o.mesh); otherPlayers.delete(id); }
+  }
+}
+
+// helper: spawn or update other player visual
+function spawnOrUpdateOtherPlayer(p){
+  let obj = otherPlayers.get(p.id);
+  if(!obj){
+    const m = new THREE.Mesh(new THREE.BoxGeometry(0.6,1.6,0.6), new THREE.MeshLambertMaterial({ color:0x8844ff }));
+    m.position.set(p.x, p.y, p.z);
+    scene.add(m);
+    otherPlayers.set(p.id, { mesh: m, lastUpdate: Date.now() });
+  } else {
+    // interpolate
+    obj.mesh.position.lerp(new THREE.Vector3(p.x, p.y, p.z), 0.4);
+    obj.lastUpdate = Date.now();
+  }
+}
+
+// send periodic position updates (10-20Hz recommended)
+setInterval(()=>{
+  if(ws && ws.readyState === WebSocket.OPEN){
+    ws.send(JSON.stringify({ type:'input', seq: Date.now(), pos:{ x: pos.x, y: pos.y, z: pos.z }, yaw, pitch }));
+  }
+}, 100); // 10Hz
+
+// utilities mapping between server block names and client's numeric constants
+function mapBlockNameToConst(name){
+  if(name === 'wood') return BLOCK.WOOD;
+  if(name === 'stone') return BLOCK.STONE;
+  if(name === 'glass') return BLOCK.GLASS;
+  if(name === 'tnt') return BLOCK.TNT;
+  if(name === 'dirt') return BLOCK.DIRT;
+  if(name === 'grass') return BLOCK.GRASS;
+  return BLOCK.WOOD;
+}
+
+// simple collision & movement (same as earlier)
+function collide(px,py,pz){
+  const minX=Math.floor(px-PLAYER_R), maxX=Math.floor(px+PLAYER_R);
+  const minZ=Math.floor(pz-PLAYER_R), maxZ=Math.floor(pz+PLAYER_R);
+  const minY=Math.floor(py), maxY=Math.floor(py+PLAYER_H-0.001);
+  for(let x=minX;x<=maxX;x++) for(let y=minY;y<=maxY;y++) for(let z=minZ;z<=maxZ;z++){
+    if(hasBlock(x,y,z)) return true;
+  }
+  return false;
+}
+function resolveStuck(xPrev,yPrev,zPrev){
+  for(let h=0.05; h<=0.6+0.001; h+=0.05){
+    if(!collide(pos.x, yPrev + h, pos.z)){ pos.y = yPrev + h; return true; }
+  }
+  pos.x = xPrev; pos.y = yPrev; pos.z = zPrev; return false;
+}
+let lastYOnGround = null;
+function updateMovement(dt){
+  const prevX=pos.x, prevY=pos.y, prevZ=pos.z;
+  const forward=(keys['w']?1:0)-(keys['s']?1:0);
+  const side=(keys['d']?1:0)-(keys['a']?1:0);
+  const isSprint = keys['shift'];
+  const baseSpeed = 9.0 * (isSprint?1.6:1.0);
+  let dx=0,dz=0;
+  if(forward||side){ dx=(Math.sin(yaw)*forward + Math.cos(yaw)*side) * baseSpeed * dt; dz=(Math.cos(yaw)*forward - Math.sin(yaw)*side) * baseSpeed * dt; }
+  if(!collide(pos.x+dx,pos.y,pos.z)) pos.x += dx;
+  if(!collide(pos.x,pos.y,pos.z+dz)) pos.z += dz;
+  velY -= 20*dt;
+  if(!collide(pos.x,pos.y+velY*dt,pos.z)){ pos.y += velY*dt; onGround=false; } else { if(velY<0) onGround=true; velY=0; }
+  if(collide(pos.x,pos.y,pos.z)) resolveStuck(prevX,prevY,prevZ);
+  if(onGround && keys[' ']){ velY = 9; onGround=false; }
+  if(onGround){
+    if(lastYOnGround !== null){
+      const fall = lastYOnGround - pos.y;
+      if(fall > 3.0 && isSurvival){
+        const dmg = Math.floor((fall - 3.0));
+        if(dmg>0){ damagePlayer(dmg); showMsg('落下ダメージ: ' + dmg); }
+      }
+    }
+    lastYOnGround = pos.y;
+  }
+}
+
+// HUD & hearts
+let isSurvival = false;
+let playerHP = 20, playerHunger = 20;
+const MAX_HP = 20, MAX_HUNG = 20;
+function updateHUD(){
+  heartsEl.innerHTML = '';
+  const full = Math.floor(playerHP / 2);
+  const half = (playerHP % 2) >= 1 ? 1 : 0;
+  const empty = 10 - full - half;
+  for(let i=0;i<full;i++) heartsEl.appendChild(createHeart('full'));
+  if(half) heartsEl.appendChild(createHeart('half'));
+  for(let i=0;i<empty;i++) heartsEl.appendChild(createHeart('empty'));
+  hpNumEl.textContent = `${Math.round(playerHP)}/${MAX_HP}`;
+}
+function createHeart(type){
+  const div=document.createElement('div'); div.className='heart';
+  let fill='#ff6b6b'; if(type==='empty') fill='#2b2b2b'; if(type==='half') fill='#ffb3b3';
+  div.innerHTML = `<svg viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg"><path d="M23.6 3c-2 0-3.9 1.1-4.6 2.7-.7-1.6-2.6-2.7-4.6-2.7-3.1 0-5.3 2.9-5.3 6.1 0 7.6 9.9 11.8 10 11.8.1 0 10-4.2 10-11.8C28.9 5.9 26.7 3 23.6 3z" fill="${fill}" /></svg>`;
+  return div;
+}
+
+function damagePlayer(amount){
+  if(!isSurvival) return;
+  playerHP = Math.max(0, playerHP - amount);
+  updateHUD();
+  if(playerHP <= 0) doRespawn();
+}
+function doRespawn(){
+  showMsg('あなたは死んだ… リスポーンします', 1500);
+  pos.x=0; pos.z=0; pos.y=40; velY=0;
+  playerHP = MAX_HP; playerHunger = MAX_HUNG;
+  for(const k in inventory) if(inventory[k] !== Infinity) inventory[k] = Math.floor(inventory[k]/2);
+  updateHotbarUI(); updateHUD(); needRebuild=true;
+}
+
+function updateHunger(dt){
+  if(!isSurvival) return;
+  hungerTimer += dt;
+  if(hungerTimer > 4.0){ hungerTimer = 0; playerHunger = Math.max(0, playerHunger - 1); updateHUD(); }
+  if(playerHunger <= 0) damagePlayer(0.2 * dt);
+}
+let hungerTimer = 0;
+
+// particles & explosion (client visual)
+const particles = [], particleGeom = new THREE.SphereGeometry(0.12,6,6), particleMatBase = new THREE.MeshBasicMaterial({ color:0xffaa44 });
+let flashTimer=0, shakeTimer=0, shakeStrength=0;
+function spawnExplosion(x,y,z, radius){
+  flashTimer = 0.22;
+  for(let i=0;i<36;i++){
+    const m = new THREE.Mesh(particleGeom, particleMatBase.clone());
+    m.position.set(x,y,z); m.scale.setScalar(0.6 + Math.random()*0.8);
+    m.userData = { vx:(Math.random()-0.5)*(2+Math.random()*4)*(radius/2), vy:(Math.random()-0.5)*(2+Math.random()*4)*(radius/2), vz:(Math.random()-0.5)*(2+Math.random()*4)*(radius/2), life:0.6 + Math.random()*0.8 };
+    m.material.transparent = true; scene.add(m); particles.push(m);
+  }
+  shakeTimer = Math.max(shakeTimer, 0.4); shakeStrength = Math.max(shakeStrength, radius * 0.6);
+}
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){
+    const p = particles[i], ud = p.userData;
+    ud.life -= dt;
+    p.position.x += ud.vx*dt; p.position.y += ud.vy*dt; p.position.z += ud.vz*dt;
+    ud.vy -= 9.8*dt*0.6;
+    if(p.material) p.material.opacity = Math.min(1, Math.max(0, ud.life/0.6));
+    p.scale.multiplyScalar(1 - dt*0.6);
+    if(ud.life <= 0){ scene.remove(p); particles.splice(i,1); }
+  }
+}
+
+// chunks load & rebuild
+function loadChunksAroundPlayer(){ const pcx = worldToChunk(pos.x), pcz = worldToChunk(pos.z); for(let cx=pcx-LOAD_RADIUS; cx<=pcx+LOAD_RADIUS; cx++) for(let cz=pcz-LOAD_RADIUS; cz<=pcz+LOAD_RADIUS; cz++) if(!chunks.has(chunkKey(cx,cz))) generateChunk(cx,cz); }
+function updateVisibleAndRebuildIfNeeded(){ loadChunksAroundPlayer(); if(needRebuild){ rebuildInstanced(); needRebuild=false; } }
+
+// keyboard quick actions
+document.addEventListener('keydown', e=>{
+  if(e.repeat) return;
+  const k = e.key;
+  if(k>='1' && k<='9'){ hotbarSelectedIndex = parseInt(k)-1; updateHotbarUI(); showMsg('スロット ' + k + ' を選択'); }
+  if(k==='tab'){ e.preventDefault(); actionMode = actionMode==='place'?'mine':'place'; document.getElementById('actionToggle').textContent = `切替: 操作 - ${actionMode==='place'?'設置':'採取'}`; showMsg('モード切替'); }
+  if(k==='i') showMsg('インベントリ（簡易）');
+});
+
+// main loop
+let last = performance.now();
+function loop(){
+  const now = performance.now(); const dt = Math.min(0.05,(now-last)/1000); last = now;
+  updateMovement(dt); updateHunger(dt); updateParticles(dt);
+  if(flashTimer>0){ flashTimer = Math.max(0, flashTimer - dt); const ft = flashTimer/0.22; const c = DAY_COLOR.clone().lerp(new THREE.Color(0xffffff), ft); scene.background.copy(c); } else scene.background.copy(DAY_COLOR);
+  let camShakeOffset = new THREE.Vector3();
+  if(shakeTimer>0){ shakeTimer = Math.max(0, shakeTimer - dt); const s = shakeStrength * (shakeTimer/0.4); camShakeOffset.set((Math.random()-0.5)*s, (Math.random()-0.5)*s*0.3, (Math.random()-0.5)*s); }
+  camera.position.set(pos.x, pos.y + PLAYER_H - 0.2, pos.z); camera.position.add(camShakeOffset); camera.rotation.set(pitch, yaw, 0, 'YXZ');
+  updateVisibleAndRebuildIfNeeded();
+  renderer.render(scene, camera);
+  camera.position.sub(camShakeOffset);
+  updateHUD();
+  requestAnimationFrame(loop);
+}
+loop();
+
+// start position safe
+(function placePlayerAtSafe(){ for(let y=20;y<100;y++){ if(!collide(0,y,0)){ pos.x=0; pos.y=y; pos.z=0; break; } } })();
+
+// debugging exposure
+window.MC = { chunks, addBlock, removeBlock, inventory, hotbarSlots, giveItem, setMode: (v)=>{ isSurvival = v; modeLabelEl.textContent = isSurvival ? 'サバイバル' : 'クリエイティブ'; } };
+
+</script>
+</body>
+</html>
